@@ -6,96 +6,40 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import textwrap
 import unittest
 from pathlib import Path
 from zipfile import ZipFile
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-ME_ATTRIBUTES = {
-    "HKCharacteristicTypeIdentifierDateOfBirth": "1990-01-01",
-    "HKCharacteristicTypeIdentifierBiologicalSex": "HKBiologicalSexMale",
-    "HKCharacteristicTypeIdentifierBloodType": "HKBloodTypeNotSet",
-    "HKCharacteristicTypeIdentifierFitzpatrickSkinType": "HKFitzpatrickSkinTypeNotSet",
-    "HKCharacteristicTypeIdentifierCardioFitnessMedicationsUse": "0",
-}
+FIXTURES_ROOT = REPO_ROOT / "tests" / "fixtures" / "apple_health_export"
+PYTHON = sys.executable
 
 
 def _attrs(attributes: dict[str, str]) -> str:
     return " ".join(f'{key}="{value}"' for key, value in attributes.items())
 
 
-def build_export_xml(*, include_extra_record: bool = False) -> str:
-    extra_record = ""
-    if include_extra_record:
-        extra_record = (
-            '<Record type="HKQuantityTypeIdentifierHeartRate" unit="count/min" value="72" '
-            'sourceName="Watch" sourceVersion="1.0" creationDate="2026-04-10 09:31:00 +0000" '
-            'startDate="2026-04-10 09:30:00 +0000" endDate="2026-04-10 09:30:00 +0000" />'
-        )
-
-    return textwrap.dedent(
-        f"""\
-        <?xml version="1.0" encoding="UTF-8"?>
-        <HealthData locale="en_US">
-          <ExportDate value="2026-04-11 00:00:00 +0000" />
-          <Me {_attrs(ME_ATTRIBUTES)} />
-          <Record type="HKQuantityTypeIdentifierStepCount" unit="count" value="1000" sourceName="Watch" sourceVersion="1.0" creationDate="2026-04-10 08:10:00 +0000" startDate="2026-04-10 08:00:00 +0000" endDate="2026-04-10 08:10:00 +0000">
-            <MetadataEntry key="HKWasUserEntered" value="NO" />
-          </Record>
-          <Record type="HKCategoryTypeIdentifierSleepAnalysis" value="HKCategoryValueSleepAnalysisAsleepCore" sourceName="Watch" sourceVersion="1.0" creationDate="2026-04-10 06:30:00 +0000" startDate="2026-04-10 00:00:00 +0000" endDate="2026-04-10 06:00:00 +0000" />
-          {extra_record}
-          <Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="30" durationUnit="min" sourceName="Watch" sourceVersion="1.0" creationDate="2026-04-10 09:30:05 +0000" startDate="2026-04-10 09:00:00 +0000" endDate="2026-04-10 09:30:00 +0000">
-            <MetadataEntry key="HKIndoorWorkout" value="0" />
-            <WorkoutEvent type="HKWorkoutEventTypeSegment" date="2026-04-10 09:00:00 +0000" duration="30" durationUnit="min" />
-            <WorkoutStatistics type="HKQuantityTypeIdentifierDistanceWalkingRunning" startDate="2026-04-10 09:00:00 +0000" endDate="2026-04-10 09:30:00 +0000" sum="5.0" unit="km" />
-            <WorkoutStatistics type="HKQuantityTypeIdentifierActiveEnergyBurned" startDate="2026-04-10 09:00:00 +0000" endDate="2026-04-10 09:30:00 +0000" sum="250" unit="Cal" />
-            <WorkoutRoute sourceName="Watch" sourceVersion="1.0" creationDate="2026-04-10 09:30:05 +0000" startDate="2026-04-10 09:00:00 +0000" endDate="2026-04-10 09:30:00 +0000" />
-          </Workout>
-          <ActivitySummary dateComponents="2026-04-10" activeEnergyBurned="500" activeEnergyBurnedGoal="600" activeEnergyBurnedUnit="Cal" appleMoveTime="45" appleMoveTimeGoal="30" appleExerciseTime="35" appleExerciseTimeGoal="30" appleStandHours="10" appleStandHoursGoal="12" />
-        </HealthData>
-        """
-    ).strip()
-
-
-def create_export_zip(path: Path, *, include_extra_record: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with ZipFile(path, "w") as archive:
-        archive.writestr("apple_health_export/export.xml", build_export_xml(include_extra_record=include_extra_record))
+def build_export_zip(path: Path, *, xml_fixture_name: str = "export.xml") -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(
-            "apple_health_export/workout-routes/route_2026-04-10_9.30am.gpx",
-            "<gpx><trk><name>sample route</name></trk></gpx>",
+            "apple_health_export/export.xml",
+            (FIXTURES_ROOT / xml_fixture_name).read_text(encoding="utf-8"),
         )
-        archive.writestr(
-            "apple_health_export/electrocardiograms/ecg_2026-04-10.csv",
-            "time,value\n0,0.10\n1,0.12\n",
-        )
-
-
-def run_cli(*args: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    python_path = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = str(REPO_ROOT) if not python_path else f"{REPO_ROOT}{os.pathsep}{python_path}"
-    return subprocess.run(
-        [sys.executable, "-m", "health.cli", *args],
-        cwd=cwd,
-        env=env,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+        for file_path in sorted(FIXTURES_ROOT.rglob("*")):
+            if not file_path.is_file() or file_path.name.startswith("export"):
+                continue
+            archive.write(file_path, arcname=file_path.relative_to(FIXTURES_ROOT.parent).as_posix())
 
 
 class HealthCliTests(unittest.TestCase):
     maxDiff = None
 
-    def test_reingest_skips_duplicates_and_preserves_counts(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-            db_path = temp_path / "health.sqlite3"
-            export_path = temp_path / "export.zip"
-            create_export_zip(export_path)
+    def test_reingest_is_deduplicated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_root = Path(tmpdir)
+            db_path = temp_root / "health.sqlite3"
+            export_path = temp_root / "export.zip"
+            build_export_zip(export_path)
 
             first = run_cli("ingest", str(export_path), "--db", str(db_path))
             self.assertEqual(first.returncode, 0, first.stderr)
@@ -122,14 +66,14 @@ class HealthCliTests(unittest.TestCase):
             self.assertEqual(counts["ecg_files"], 1)
             self.assertEqual(counts["workout_routes"], 1)
 
-    def test_incremental_export_and_agent_queries(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-            db_path = temp_path / "health.sqlite3"
-            export_v1 = temp_path / "export-v1.zip"
-            export_v2 = temp_path / "export-v2.zip"
-            create_export_zip(export_v1, include_extra_record=False)
-            create_export_zip(export_v2, include_extra_record=True)
+    def test_newer_full_export_adds_only_new_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_root = Path(tmpdir)
+            db_path = temp_root / "health.sqlite3"
+            first_export = temp_root / "export-first.zip"
+            second_export = temp_root / "export-second.zip"
+            build_export_zip(first_export)
+            build_export_zip(second_export, xml_fixture_name="export_with_extra_record.xml")
 
             first = run_cli("ingest", str(export_v1), "--db", str(db_path))
             self.assertEqual(first.returncode, 0, first.stderr)
@@ -139,25 +83,145 @@ class HealthCliTests(unittest.TestCase):
             self.assertEqual(second_payload["counts"]["records_inserted"], 1)
             self.assertGreaterEqual(second_payload["counts"]["records_skipped"], 2)
 
-            target_add = run_cli(
-                "targets",
-                "add",
+            self.assertEqual(second["import_run"]["inserted_count"], 2)
+            self.assertEqual(second["import_run"]["skipped_count"], 8)
+
+            with sqlite3.connect(db_path) as connection:
+                self.assertEqual(fetch_scalar(connection, "SELECT COUNT(*) FROM import_runs"), 2)
+                self.assertEqual(fetch_scalar(connection, "SELECT COUNT(*) FROM source_assets"), 4)
+                self.assertEqual(fetch_scalar(connection, "SELECT COUNT(*) FROM health_records"), 4)
+                self.assertEqual(
+                    fetch_scalar(
+                        connection,
+                        "SELECT COUNT(*) FROM daily_metrics WHERE metric_type='HKQuantityTypeIdentifierStepCount'",
+                    ),
+                    2,
+                )
+
+    def test_target_history_and_advice_listing_are_queryable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_root = Path(tmpdir)
+            db_path = temp_root / "health.sqlite3"
+            export_path = temp_root / "export.zip"
+            build_export_zip(export_path)
+
+            run_cli("ingest", str(export_path), "--db", str(db_path))
+            added_target = json.loads(
+                run_cli(
+                    "targets",
+                    "add",
+                    "--db",
+                    str(db_path),
+                    "--category",
+                    "activity",
+                    "--metric",
+                    "HKQuantityTypeIdentifierStepCount",
+                    "--operator",
+                    ">=",
+                    "--target",
+                    "10000",
+                    "--unit",
+                    "count",
+                    "--priority",
+                    "high",
+                    "--effective-start",
+                    "2026-04-12",
+                    "--rationale",
+                    "Maintain daily activity.",
+                ).stdout
+            )
+            updated_target = json.loads(
+                run_cli(
+                    "targets",
+                    "update",
+                    "--db",
+                    str(db_path),
+                    "--target-id",
+                    added_target["target_id"],
+                    "--target",
+                    "12000",
+                    "--effective-start",
+                    "2026-04-13",
+                    "--rationale",
+                    "Raise the daily goal.",
+                ).stdout
+            )
+            run_cli(
+                "advice",
+                "log",
                 "--db",
                 str(db_path),
-                "--category",
+                "--agent",
+                "codex",
+                "--text",
+                "Increase walking volume this afternoon.",
+                "--window-start",
+                "2026-04-12",
+                "--window-end",
+                "2026-04-18",
+                "--tag",
                 "activity",
-                "--metric",
-                "HKQuantityTypeIdentifierStepCount",
-                "--operator",
-                ">=",
-                "--value",
-                "8000",
-                "--unit",
-                "count",
-                "--priority",
-                "2",
-                "--note",
-                "Daily walking target",
+                "--target-id",
+                added_target["target_id"],
+            )
+
+            active_targets = json.loads(run_cli("query", "active-targets", "--db", str(db_path)).stdout)
+            history = json.loads(
+                run_cli(
+                    "targets",
+                    "history",
+                    "--db",
+                    str(db_path),
+                    "--target-id",
+                    added_target["target_id"],
+                ).stdout
+            )
+            advice_history = json.loads(
+                run_cli("advice", "list", "--db", str(db_path), "--days", "30").stdout
+            )
+
+            self.assertEqual(len(active_targets["rows"]), 1)
+            self.assertEqual(active_targets["rows"][0]["target_value"], "12000")
+            self.assertEqual(updated_target["target_revision"]["target_value"], "12000")
+            self.assertEqual(len(history["rows"]), 2)
+            self.assertTrue(
+                {row["target_value"] for row in history["rows"]} >= {"10000", "12000"}
+            )
+            self.assertEqual(len(advice_history["rows"]), 1)
+            self.assertEqual(advice_history["rows"][0]["agent_name"], "codex")
+            self.assertIn(added_target["target_id"], advice_history["rows"][0]["target_ids"])
+
+    def test_context_bundle_and_named_queries_return_agent_facing_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_root = Path(tmpdir)
+            db_path = temp_root / "health.sqlite3"
+            export_path = temp_root / "export.zip"
+            build_export_zip(export_path)
+
+            run_cli("ingest", str(export_path), "--db", str(db_path))
+            added_target = json.loads(
+                run_cli(
+                    "targets",
+                    "add",
+                    "--db",
+                    str(db_path),
+                    "--category",
+                    "activity",
+                    "--metric",
+                    "HKQuantityTypeIdentifierStepCount",
+                    "--operator",
+                    ">=",
+                    "--target",
+                    "10000",
+                    "--unit",
+                    "count",
+                    "--priority",
+                    "high",
+                    "--effective-start",
+                    "2026-04-12",
+                    "--rationale",
+                    "Maintain daily activity.",
+                ).stdout
             )
             self.assertEqual(target_add.returncode, 0, target_add.stderr)
             target_payload = json.loads(target_add.stdout)
@@ -183,21 +247,35 @@ class HealthCliTests(unittest.TestCase):
             )
             self.assertEqual(advice.returncode, 0, advice.stderr)
 
-            context = run_cli("context", "build", "--db", str(db_path), "--days", "7")
-            self.assertEqual(context.returncode, 0, context.stderr)
-            context_payload = json.loads(context.stdout)
-            self.assertEqual(len(context_payload["active_targets"]), 1)
-            self.assertEqual(context_payload["active_targets"][0]["metric"], "HKQuantityTypeIdentifierStepCount")
-            self.assertEqual(len(context_payload["recent_advice"]), 1)
-            self.assertEqual(context_payload["recent_workouts"][0]["workout_activity_type"], "HKWorkoutActivityTypeRunning")
-            self.assertTrue(any(item["record_type"] == "HKQuantityTypeIdentifierStepCount" for item in context_payload["latest_metric_snapshots"]))
-            self.assertTrue(any(item["record_type"] == "HKQuantityTypeIdentifierHeartRate" for item in context_payload["latest_metric_snapshots"]))
-            self.assertEqual(context_payload["sleep_daily"][0]["sleep_hours"], 6.0)
+            context = json.loads(run_cli("context", "build", "--db", str(db_path), "--days", "30").stdout)
+            daily_metrics = json.loads(run_cli("query", "daily-metrics", "--db", str(db_path)).stdout)
+            weekly_metrics = json.loads(run_cli("query", "weekly-metrics", "--db", str(db_path)).stdout)
+            snapshots = json.loads(
+                run_cli("query", "latest-metric-snapshots", "--db", str(db_path)).stdout
+            )
 
-            snapshots = run_cli("query", "latest-snapshots", "--db", str(db_path), "--limit", "10")
-            self.assertEqual(snapshots.returncode, 0, snapshots.stderr)
-            snapshots_payload = json.loads(snapshots.stdout)
-            self.assertEqual({item["record_type"] for item in snapshots_payload}, {"HKQuantityTypeIdentifierHeartRate", "HKQuantityTypeIdentifierStepCount"})
+            self.assertEqual(len(context["active_targets"]), 1)
+            self.assertEqual(context["active_targets"][0]["metric"], "HKQuantityTypeIdentifierStepCount")
+            self.assertEqual(len(context["recent_advice"]), 1)
+            self.assertEqual(context["recent_advice"][0]["agent_name"], "codex")
+            self.assertTrue(context["daily_metrics"])
+            self.assertTrue(context["weekly_metrics"])
+            self.assertTrue(context["latest_metric_snapshots"])
+            self.assertEqual(len(context["recent_workouts"]), 1)
+            self.assertEqual(len(context["recent_activity_summaries"]), 1)
+            self.assertTrue(
+                any(
+                    row["metric_type"] == "HKQuantityTypeIdentifierStepCount"
+                    for row in daily_metrics["rows"]
+                )
+            )
+            self.assertTrue(weekly_metrics["rows"])
+            self.assertTrue(
+                any(
+                    row["metric_type"] == "HKQuantityTypeIdentifierStepCount"
+                    for row in snapshots["rows"]
+                )
+            )
 
             targets = run_cli("query", "active-targets", "--db", str(db_path))
             self.assertEqual(targets.returncode, 0, targets.stderr)
