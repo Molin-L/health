@@ -1,0 +1,37 @@
+{
+  "name": "health",
+  "version": "0.1.0",
+  "description": "Thin Codex wrapper for the shared local Apple Health Python CLI.",
+  "author": {
+    "name": "health repo",
+    "email": "noreply@example.invalid",
+    "url": "https://example.invalid/health"
+  },
+  "license": "UNLICENSED",
+  "keywords": [
+    "health",
+    "apple-health",
+    "sqlite",
+    "cli"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Health",
+    "shortDescription": "Delegate Apple Health tasks to the repo-local Python CLI.",
+    "longDescription": "Thin wrapper surfaces for ingest, query, targets, advice, and context commands backed by the shared Python CLI.",
+    "developerName": "health repo",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive"
+    ],
+    "websiteURL": "https://example.invalid/health",
+    "privacyPolicyURL": "https://example.invalid/privacy",
+    "termsOfServiceURL": "https://example.invalid/terms",
+    "defaultPrompt": [
+      "Build a recent health context bundle.",
+      "Ingest the latest Apple Health export.",
+      "Show active health targets."
+    ],
+    "brandColor": "#2563EB"
+  }
+}

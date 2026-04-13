@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+PYTHON_BIN="${HEALTH_PYTHON_BIN:-python3}"
+PYTHON_MODULE="${HEALTH_PYTHON_MODULE:-health}"
+
+export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+
+module_available() {
+  "$PYTHON_BIN" - <<'PY' "$PYTHON_MODULE"
+import importlib.util
+import sys
+
+module_name = sys.argv[1]
+raise SystemExit(0 if importlib.util.find_spec(module_name) else 1)
+PY
+}
+
+print_usage() {
+  cat <<EOF
+usage: ./bin/health <command> [options]
+
+Thin wrapper for the shared Python CLI contract:
+  $PYTHON_BIN -m $PYTHON_MODULE <command> [options]
+
+Planned commands:
+  ingest <export.zip>
+  targets add|update|list|history
+  advice log|list
+  context build [--days N] [--target <id|active>]
+  query <named-query>
+
+Environment overrides:
+  HEALTH_PYTHON_BIN     Python executable to use (default: python3)
+  HEALTH_PYTHON_MODULE  Python module to invoke (default: health)
+EOF
+}
+
+if [ "$#" -eq 0 ] || [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "help" ]; then
+  print_usage
+  exit 0
+fi
+
+if module_available; then
+  exec "$PYTHON_BIN" -m "$PYTHON_MODULE" "$@"
+fi
+
+{
+  echo "error: shared Python CLI module '$PYTHON_MODULE' is not available yet."
+  echo
+  print_usage
+} >&2
+exit 1

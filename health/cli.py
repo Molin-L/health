@@ -22,6 +22,19 @@ def _print(payload: Any) -> int:
     return 0
 
 
+def _parse_priority(value: str) -> int:
+    aliases = {
+        "low": 1,
+        "medium": 5,
+        "med": 5,
+        "high": 10,
+    }
+    lowered = value.strip().lower()
+    if lowered in aliases:
+        return aliases[lowered]
+    return int(value)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="health")
     parser.add_argument("--db", default="health.sqlite3", help="SQLite database path")
@@ -40,11 +53,11 @@ def build_parser() -> argparse.ArgumentParser:
     targets_add.add_argument("--category", required=True)
     targets_add.add_argument("--metric", required=True)
     targets_add.add_argument("--operator", required=True)
-    targets_add.add_argument("--value", required=True)
+    targets_add.add_argument("--value", "--target", dest="value", required=True)
     targets_add.add_argument("--secondary-value")
     targets_add.add_argument("--unit")
-    targets_add.add_argument("--priority", type=int, default=0)
-    targets_add.add_argument("--note")
+    targets_add.add_argument("--priority", type=_parse_priority, default=0)
+    targets_add.add_argument("--note", "--rationale", dest="note")
     targets_add.add_argument("--effective-start")
     targets_add.add_argument("--effective-end")
     targets_add.set_defaults(
@@ -70,11 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
     targets_update.add_argument("--category")
     targets_update.add_argument("--metric")
     targets_update.add_argument("--operator")
-    targets_update.add_argument("--value")
+    targets_update.add_argument("--value", "--target", dest="value")
     targets_update.add_argument("--secondary-value")
     targets_update.add_argument("--unit")
-    targets_update.add_argument("--priority", type=int)
-    targets_update.add_argument("--note")
+    targets_update.add_argument("--priority", type=_parse_priority)
+    targets_update.add_argument("--note", "--rationale", dest="note")
     targets_update.add_argument("--effective-start")
     targets_update.add_argument("--effective-end")
     targets_update.add_argument("--status")
@@ -114,7 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     advice_log.add_argument("--text", required=True)
     advice_log.add_argument("--window-start")
     advice_log.add_argument("--window-end")
-    advice_log.add_argument("--target", action="append", default=[])
+    advice_log.add_argument("--target", "--target-id", dest="target_ids", action="append", default=[])
     advice_log.add_argument("--tag", action="append", default=[])
     advice_log.add_argument("--follow-up")
     advice_log.add_argument("--outcome")
@@ -126,7 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
                 advice_text=args.text,
                 window_start=args.window_start,
                 window_end=args.window_end,
-                targets=args.target,
+                targets=args.target_ids,
                 tags=args.tag,
                 follow_up=args.follow_up,
                 outcome=args.outcome,
@@ -136,7 +149,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     advice_list = advice_subparsers.add_parser("list", parents=[db_parent])
     advice_list.add_argument("--limit", type=int, default=20)
-    advice_list.set_defaults(func=lambda args: _print(list_advice(args.db, limit=args.limit)))
+    advice_list.add_argument("--days", type=int)
+    advice_list.set_defaults(func=lambda args: _print(list_advice(args.db, limit=args.limit, days=args.days)))
 
     context_parser = subparsers.add_parser("context", help="Build agent context bundle")
     context_subparsers = context_parser.add_subparsers(dest="context_command", required=True)

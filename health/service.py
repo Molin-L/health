@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,35 @@ def _connect(db_path: str | Path) -> sqlite3.Connection:
     connection = connect(db_path)
     initialize(connection)
     return connection
+
+
+def _advice_target_ids(connection: sqlite3.Connection, advice_ids: list[str]) -> dict[str, list[str]]:
+    if not advice_ids:
+        return {}
+    placeholders = ",".join("?" for _ in advice_ids)
+    rows = connection.execute(
+        f"""
+        SELECT advice_id, target_id
+        FROM advice_target_links
+        WHERE advice_id IN ({placeholders})
+        ORDER BY target_id
+        """,
+        advice_ids,
+    ).fetchall()
+    payload: dict[str, list[str]] = {advice_id: [] for advice_id in advice_ids}
+    for row in rows:
+        payload.setdefault(row["advice_id"], []).append(row["target_id"])
+    return payload
+
+
+def _serialize_advice_rows(connection: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    payload = list_from_rows(rows)
+    advice_ids = [item["advice_id"] for item in payload]
+    targets_by_advice = _advice_target_ids(connection, advice_ids)
+    for item in payload:
+        item["tags"] = json.loads(item.pop("tags_json") or "[]")
+        item["target_ids"] = targets_by_advice.get(item["advice_id"], [])
+    return payload
 
 
 def add_target(
@@ -182,16 +212,21 @@ def log_advice(
     return {"advice_id": advice_id, "target_count": len(targets)}
 
 
-def list_advice(db_path: str | Path, *, limit: int = 20) -> list[dict[str, Any]]:
+def list_advice(db_path: str | Path, *, limit: int = 20, days: int | None = None) -> list[dict[str, Any]]:
     connection = _connect(db_path)
-    rows = connection.execute(
-        "SELECT * FROM advice_events ORDER BY created_at DESC LIMIT ?",
-        (limit,),
-    ).fetchall()
+    if days is not None:
+        cutoff = (datetime.now(UTC) - timedelta(days=max(days, 0))).isoformat().replace("+00:00", "Z")
+        rows = connection.execute(
+            "SELECT * FROM advice_events WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?",
+            (cutoff, limit),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            "SELECT * FROM advice_events ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    payload = _serialize_advice_rows(connection, rows)
     connection.close()
-    payload = list_from_rows(rows)
-    for item in payload:
-        item["tags"] = json.loads(item.pop("tags_json") or "[]")
     return payload
 
 
@@ -250,11 +285,8 @@ def build_context(db_path: str | Path, *, days: int, target: str | None = None) 
     recent_advice = connection.execute(
         "SELECT * FROM advice_events ORDER BY created_at DESC LIMIT 20"
     ).fetchall()
+    advice_payload = _serialize_advice_rows(connection, recent_advice)
     connection.close()
-
-    advice_payload = list_from_rows(recent_advice)
-    for item in advice_payload:
-        item["tags"] = json.loads(item.pop("tags_json") or "[]")
 
     return {
         "latest_day": latest_day,
@@ -284,7 +316,7 @@ def named_query(db_path: str | Path, *, name: str, limit: int = 20) -> Any:
                 "targets": connection.execute("SELECT COUNT(*) FROM targets").fetchone()[0],
                 "advice_events": connection.execute("SELECT COUNT(*) FROM advice_events").fetchone()[0],
             }
-        elif name == "latest-snapshots":
+        elif name in {"latest-snapshots", "latest-metric-snapshots"}:
             payload = list_from_rows(
                 connection.execute(
                     "SELECT * FROM latest_metric_snapshots ORDER BY recorded_at DESC, record_type ASC LIMIT ?", (limit,)
@@ -309,13 +341,10 @@ def named_query(db_path: str | Path, *, name: str, limit: int = 20) -> Any:
                 ).fetchall()
             )
         elif name == "advice-history":
-            payload = list_from_rows(
-                connection.execute(
-                    "SELECT * FROM advice_events ORDER BY created_at DESC LIMIT ?", (limit,)
-                ).fetchall()
-            )
-            for item in payload:
-                item["tags"] = json.loads(item.pop("tags_json") or "[]")
+            rows = connection.execute(
+                "SELECT * FROM advice_events ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+            payload = _serialize_advice_rows(connection, rows)
         else:
             raise SystemExit(f"unknown query name: {name}")
     finally:

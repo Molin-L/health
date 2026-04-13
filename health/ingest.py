@@ -9,7 +9,7 @@ from zipfile import ZipFile, ZipInfo
 
 from . import summaries
 from .db import connect, initialize
-from .util import coerce_float, file_sha256, iso_to_day, now_utc_iso, parse_apple_datetime, stable_hash
+from .util import coerce_float, file_sha256, now_utc_iso, parse_apple_datetime, stable_hash
 
 ROUTE_PATH_RE = re.compile(r"route_(\d{4}-\d{2}-\d{2})")
 ECG_PATH_RE = re.compile(r"ecg_(\d{4}-\d{2}-\d{2})")
@@ -235,6 +235,8 @@ def _ingest_records(connection: sqlite3.Connection, archive: ZipFile, counts: di
                 )
                 counts["workouts_inserted"] += int(inserted)
                 counts["workouts_skipped"] += int(not inserted)
+                has_distance_stat = False
+                has_energy_stat = False
                 for child in list(elem):
                     if child.tag == "WorkoutEvent":
                         event_inserted = _insert_with_count(
@@ -255,6 +257,9 @@ def _ingest_records(connection: sqlite3.Connection, archive: ZipFile, counts: di
                         counts["workout_events_inserted"] += int(event_inserted)
                         counts["workout_events_skipped"] += int(not event_inserted)
                     elif child.tag == "WorkoutStatistics":
+                        statistic_type = child.attrib.get("type", "")
+                        has_distance_stat = has_distance_stat or statistic_type == "HKQuantityTypeIdentifierDistanceWalkingRunning"
+                        has_energy_stat = has_energy_stat or statistic_type == "HKQuantityTypeIdentifierActiveEnergyBurned"
                         stat_inserted = _insert_with_count(
                             connection,
                             """
@@ -265,7 +270,7 @@ def _ingest_records(connection: sqlite3.Connection, archive: ZipFile, counts: di
                             (
                                 _stat_uid(workout_uid, child.attrib),
                                 workout_uid,
-                                child.attrib.get("type", ""),
+                                statistic_type,
                                 parse_apple_datetime(child.attrib.get("startDate")),
                                 parse_apple_datetime(child.attrib.get("endDate")),
                                 coerce_float(child.attrib.get("sum")),
@@ -277,6 +282,50 @@ def _ingest_records(connection: sqlite3.Connection, archive: ZipFile, counts: di
                         )
                         counts["workout_statistics_inserted"] += int(stat_inserted)
                         counts["workout_statistics_skipped"] += int(not stat_inserted)
+                synthetic_statistics: list[dict[str, str]] = []
+                if not has_distance_stat and elem.attrib.get("totalDistance"):
+                    synthetic_statistics.append(
+                        {
+                            "type": "HKQuantityTypeIdentifierDistanceWalkingRunning",
+                            "startDate": elem.attrib.get("startDate", ""),
+                            "endDate": elem.attrib.get("endDate", ""),
+                            "sum": elem.attrib.get("totalDistance", ""),
+                            "unit": elem.attrib.get("totalDistanceUnit", ""),
+                        }
+                    )
+                if not has_energy_stat and elem.attrib.get("totalEnergyBurned"):
+                    synthetic_statistics.append(
+                        {
+                            "type": "HKQuantityTypeIdentifierActiveEnergyBurned",
+                            "startDate": elem.attrib.get("startDate", ""),
+                            "endDate": elem.attrib.get("endDate", ""),
+                            "sum": elem.attrib.get("totalEnergyBurned", ""),
+                            "unit": elem.attrib.get("totalEnergyBurnedUnit", ""),
+                        }
+                    )
+                for synthetic in synthetic_statistics:
+                    stat_inserted = _insert_with_count(
+                        connection,
+                        """
+                        INSERT OR IGNORE INTO workout_statistics (
+                            stat_uid, workout_uid, statistic_type, start_date, end_date, sum_value, avg_value, min_value, max_value, unit
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            _stat_uid(workout_uid, synthetic),
+                            workout_uid,
+                            synthetic["type"],
+                            parse_apple_datetime(synthetic.get("startDate")),
+                            parse_apple_datetime(synthetic.get("endDate")),
+                            coerce_float(synthetic.get("sum")),
+                            None,
+                            None,
+                            None,
+                            synthetic.get("unit"),
+                        ),
+                    )
+                    counts["workout_statistics_inserted"] += int(stat_inserted)
+                    counts["workout_statistics_skipped"] += int(not stat_inserted)
                 elem.clear()
                 root.clear()
             elif elem.tag == "ActivitySummary":

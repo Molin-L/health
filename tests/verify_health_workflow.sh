@@ -7,7 +7,7 @@ cd "$repo_root"
 export PYTHONPATH="$repo_root${PYTHONPATH:+:$PYTHONPATH}"
 
 printf '==> Ruff\n'
-ruff check tests/test_health_cli.py
+ruff check health tests
 
 printf '\n==> Unit tests\n'
-python3 -m unittest tests/test_health_cli.py
+python3 -m unittest tests.test_health_cli tests.test_wrapper_surfaces -v

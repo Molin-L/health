@@ -8,19 +8,36 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES_ROOT = REPO_ROOT / "tests" / "fixtures" / "apple_health_export"
 PYTHON = sys.executable
 
 
-def _attrs(attributes: dict[str, str]) -> str:
-    return " ".join(f'{key}="{value}"' for key, value in attributes.items())
+def run_cli(*args: str, expect_ok: bool = True) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        f"{REPO_ROOT}{os.pathsep}{existing}" if existing else str(REPO_ROOT)
+    )
+    result = subprocess.run(
+        [PYTHON, "-m", "health", *args],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if expect_ok and result.returncode != 0:
+        raise AssertionError(
+            f"CLI failed for args={args!r}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+    return result
 
 
 def build_export_zip(path: Path, *, xml_fixture_name: str = "export.xml") -> None:
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
         archive.writestr(
             "apple_health_export/export.xml",
             (FIXTURES_ROOT / xml_fixture_name).read_text(encoding="utf-8"),
@@ -28,10 +45,17 @@ def build_export_zip(path: Path, *, xml_fixture_name: str = "export.xml") -> Non
         for file_path in sorted(FIXTURES_ROOT.rglob("*")):
             if not file_path.is_file() or file_path.name.startswith("export"):
                 continue
-            archive.write(file_path, arcname=file_path.relative_to(FIXTURES_ROOT.parent).as_posix())
+            archive.write(
+                file_path,
+                arcname=file_path.relative_to(FIXTURES_ROOT.parent).as_posix(),
+            )
 
 
-class HealthCliTests(unittest.TestCase):
+def fetch_scalar(connection: sqlite3.Connection, query: str) -> int:
+    return int(connection.execute(query).fetchone()[0])
+
+
+class HealthWorkflowCliTests(unittest.TestCase):
     maxDiff = None
 
     def test_reingest_is_deduplicated(self) -> None:
@@ -41,26 +65,21 @@ class HealthCliTests(unittest.TestCase):
             export_path = temp_root / "export.zip"
             build_export_zip(export_path)
 
-            first = run_cli("ingest", str(export_path), "--db", str(db_path))
-            self.assertEqual(first.returncode, 0, first.stderr)
-            first_payload = json.loads(first.stdout)
-            self.assertEqual(first_payload["counts"]["records_inserted"], 2)
-            self.assertEqual(first_payload["counts"]["workouts_inserted"], 1)
-            self.assertEqual(first_payload["counts"]["activity_summaries_inserted"], 1)
-            self.assertEqual(first_payload["counts"]["ecg_files_inserted"], 1)
-            self.assertEqual(first_payload["counts"]["workout_route_assets_inserted"], 1)
+            first = json.loads(run_cli("ingest", str(export_path), "--db", str(db_path)).stdout)
+            second = json.loads(run_cli("ingest", str(export_path), "--db", str(db_path)).stdout)
 
-            second = run_cli("ingest", str(export_path), "--db", str(db_path))
-            self.assertEqual(second.returncode, 0, second.stderr)
-            second_payload = json.loads(second.stdout)
-            self.assertEqual(second_payload["counts"]["records_inserted"], 0)
-            self.assertEqual(second_payload["counts"]["workouts_inserted"], 0)
-            self.assertGreaterEqual(second_payload["counts"]["records_skipped"], 2)
+            self.assertEqual(first["counts"]["records_inserted"], 3)
+            self.assertEqual(first["counts"]["workouts_inserted"], 1)
+            self.assertEqual(first["counts"]["activity_summaries_inserted"], 1)
+            self.assertEqual(first["counts"]["ecg_files_inserted"], 1)
+            self.assertEqual(first["counts"]["workout_route_assets_inserted"], 1)
 
-            query = run_cli("query", "record-counts", "--db", str(db_path))
-            self.assertEqual(query.returncode, 0, query.stderr)
-            counts = json.loads(query.stdout)
-            self.assertEqual(counts["health_records"], 2)
+            self.assertEqual(second["counts"]["records_inserted"], 0)
+            self.assertEqual(second["counts"]["workouts_inserted"], 0)
+            self.assertGreaterEqual(second["counts"]["records_skipped"], 3)
+
+            counts = json.loads(run_cli("query", "record-counts", "--db", str(db_path)).stdout)
+            self.assertEqual(counts["health_records"], 3)
             self.assertEqual(counts["workouts"], 1)
             self.assertEqual(counts["activity_summaries"], 1)
             self.assertEqual(counts["ecg_files"], 1)
@@ -75,16 +94,11 @@ class HealthCliTests(unittest.TestCase):
             build_export_zip(first_export)
             build_export_zip(second_export, xml_fixture_name="export_with_extra_record.xml")
 
-            first = run_cli("ingest", str(export_v1), "--db", str(db_path))
-            self.assertEqual(first.returncode, 0, first.stderr)
-            second = run_cli("ingest", str(export_v2), "--db", str(db_path))
-            self.assertEqual(second.returncode, 0, second.stderr)
-            second_payload = json.loads(second.stdout)
-            self.assertEqual(second_payload["counts"]["records_inserted"], 1)
-            self.assertGreaterEqual(second_payload["counts"]["records_skipped"], 2)
+            run_cli("ingest", str(first_export), "--db", str(db_path))
+            second = json.loads(run_cli("ingest", str(second_export), "--db", str(db_path)).stdout)
 
-            self.assertEqual(second["import_run"]["inserted_count"], 2)
-            self.assertEqual(second["import_run"]["skipped_count"], 8)
+            self.assertEqual(second["counts"]["records_inserted"], 1)
+            self.assertGreaterEqual(second["counts"]["records_skipped"], 3)
 
             with sqlite3.connect(db_path) as connection:
                 self.assertEqual(fetch_scalar(connection, "SELECT COUNT(*) FROM import_runs"), 2)
@@ -93,7 +107,7 @@ class HealthCliTests(unittest.TestCase):
                 self.assertEqual(
                     fetch_scalar(
                         connection,
-                        "SELECT COUNT(*) FROM daily_metrics WHERE metric_type='HKQuantityTypeIdentifierStepCount'",
+                        "SELECT COUNT(*) FROM daily_metrics WHERE record_type='HKQuantityTypeIdentifierStepCount'",
                     ),
                     2,
                 )
@@ -180,16 +194,16 @@ class HealthCliTests(unittest.TestCase):
                 run_cli("advice", "list", "--db", str(db_path), "--days", "30").stdout
             )
 
-            self.assertEqual(len(active_targets["rows"]), 1)
-            self.assertEqual(active_targets["rows"][0]["target_value"], "12000")
-            self.assertEqual(updated_target["target_revision"]["target_value"], "12000")
-            self.assertEqual(len(history["rows"]), 2)
+            self.assertEqual(len(active_targets), 1)
+            self.assertEqual(active_targets[0]["value_text"], "12000")
+            self.assertEqual(updated_target["status"], "active")
+            self.assertEqual(len(history), 2)
             self.assertTrue(
-                {row["target_value"] for row in history["rows"]} >= {"10000", "12000"}
+                {row["value_text"] for row in history} >= {"10000", "12000"}
             )
-            self.assertEqual(len(advice_history["rows"]), 1)
-            self.assertEqual(advice_history["rows"][0]["agent_name"], "codex")
-            self.assertIn(added_target["target_id"], advice_history["rows"][0]["target_ids"])
+            self.assertEqual(len(advice_history), 1)
+            self.assertEqual(advice_history[0]["agent_name"], "codex")
+            self.assertIn(added_target["target_id"], advice_history[0]["target_ids"])
 
     def test_context_bundle_and_named_queries_return_agent_facing_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -223,11 +237,7 @@ class HealthCliTests(unittest.TestCase):
                     "Maintain daily activity.",
                 ).stdout
             )
-            self.assertEqual(target_add.returncode, 0, target_add.stderr)
-            target_payload = json.loads(target_add.stdout)
-            target_id = target_payload["target_id"]
-
-            advice = run_cli(
+            run_cli(
                 "advice",
                 "log",
                 "--db",
@@ -240,60 +250,47 @@ class HealthCliTests(unittest.TestCase):
                 "2026-04-10T00:00:00+00:00",
                 "--window-end",
                 "2026-04-10T23:59:59+00:00",
-                "--target",
-                target_id,
+                "--target-id",
+                added_target["target_id"],
                 "--tag",
                 "recovery",
             )
-            self.assertEqual(advice.returncode, 0, advice.stderr)
 
-            context = run_cli("context", "build", "--db", str(db_path), "--days", "7")
-            self.assertEqual(context.returncode, 0, context.stderr)
-            context_payload = json.loads(context.stdout)
-            self.assertEqual(len(context_payload["active_targets"]), 1)
-            self.assertEqual(context_payload["active_targets"][0]["metric"], "HKQuantityTypeIdentifierStepCount")
-            self.assertEqual(len(context_payload["recent_advice"]), 1)
-            self.assertEqual(context_payload["recent_workouts"][0]["workout_activity_type"], "HKWorkoutActivityTypeRunning")
-            self.assertTrue(any(item["record_type"] == "HKQuantityTypeIdentifierStepCount" for item in context_payload["latest_metric_snapshots"]))
-            self.assertTrue(any(item["record_type"] == "HKQuantityTypeIdentifierHeartRate" for item in context_payload["latest_metric_snapshots"]))
-            self.assertEqual(context_payload["sleep_daily"][0]["sleep_hours"], 6.0)
-            self.assertEqual(context_payload["workout_daily"][0]["workout_count"], 1)
-            self.assertEqual(context_payload["workout_daily"][0]["total_distance_km"], 5.0)
-            self.assertEqual(context_payload["workout_daily"][0]["total_active_energy_cal"], 250.0)
+            context = json.loads(run_cli("context", "build", "--db", str(db_path), "--days", "30").stdout)
+            daily_metrics = json.loads(run_cli("query", "daily-metrics", "--db", str(db_path)).stdout)
+            weekly_metrics = json.loads(run_cli("query", "weekly-metrics", "--db", str(db_path)).stdout)
+            snapshots = json.loads(
+                run_cli("query", "latest-metric-snapshots", "--db", str(db_path)).stdout
+            )
 
             self.assertEqual(len(context["active_targets"]), 1)
             self.assertEqual(context["active_targets"][0]["metric"], "HKQuantityTypeIdentifierStepCount")
             self.assertEqual(len(context["recent_advice"]), 1)
             self.assertEqual(context["recent_advice"][0]["agent_name"], "codex")
+            self.assertIn(added_target["target_id"], context["recent_advice"][0]["target_ids"])
             self.assertTrue(context["daily_metrics"])
             self.assertTrue(context["weekly_metrics"])
             self.assertTrue(context["latest_metric_snapshots"])
             self.assertEqual(len(context["recent_workouts"]), 1)
+            self.assertEqual(context["recent_workouts"][0]["workout_activity_type"], "HKWorkoutActivityTypeWalking")
             self.assertEqual(len(context["recent_activity_summaries"]), 1)
+            self.assertEqual(context["sleep_daily"][0]["sleep_hours"], 6.5)
+            self.assertEqual(context["workout_daily"][0]["workout_count"], 1)
+            self.assertEqual(context["workout_daily"][0]["total_distance_km"], 2.5)
+            self.assertEqual(context["workout_daily"][0]["total_active_energy_cal"], 200.0)
             self.assertTrue(
                 any(
-                    row["metric_type"] == "HKQuantityTypeIdentifierStepCount"
-                    for row in daily_metrics["rows"]
+                    row["record_type"] == "HKQuantityTypeIdentifierStepCount"
+                    for row in daily_metrics
                 )
             )
-            self.assertTrue(weekly_metrics["rows"])
+            self.assertTrue(weekly_metrics)
             self.assertTrue(
                 any(
-                    row["metric_type"] == "HKQuantityTypeIdentifierStepCount"
-                    for row in snapshots["rows"]
+                    row["record_type"] == "HKQuantityTypeIdentifierStepCount"
+                    for row in snapshots
                 )
             )
-
-            targets = run_cli("query", "active-targets", "--db", str(db_path))
-            self.assertEqual(targets.returncode, 0, targets.stderr)
-            active_targets = json.loads(targets.stdout)
-            self.assertEqual(active_targets[0]["target_id"], target_id)
-
-            with sqlite3.connect(db_path) as connection:
-                advice_links = connection.execute("SELECT COUNT(*) FROM advice_target_links").fetchone()[0]
-                daily_rows = connection.execute("SELECT COUNT(*) FROM daily_metrics").fetchone()[0]
-            self.assertEqual(advice_links, 1)
-            self.assertGreaterEqual(daily_rows, 2)
 
 
 if __name__ == "__main__":
