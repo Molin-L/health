@@ -247,12 +247,19 @@ class HealthCliTests(unittest.TestCase):
             )
             self.assertEqual(advice.returncode, 0, advice.stderr)
 
-            context = json.loads(run_cli("context", "build", "--db", str(db_path), "--days", "30").stdout)
-            daily_metrics = json.loads(run_cli("query", "daily-metrics", "--db", str(db_path)).stdout)
-            weekly_metrics = json.loads(run_cli("query", "weekly-metrics", "--db", str(db_path)).stdout)
-            snapshots = json.loads(
-                run_cli("query", "latest-metric-snapshots", "--db", str(db_path)).stdout
-            )
+            context = run_cli("context", "build", "--db", str(db_path), "--days", "7")
+            self.assertEqual(context.returncode, 0, context.stderr)
+            context_payload = json.loads(context.stdout)
+            self.assertEqual(len(context_payload["active_targets"]), 1)
+            self.assertEqual(context_payload["active_targets"][0]["metric"], "HKQuantityTypeIdentifierStepCount")
+            self.assertEqual(len(context_payload["recent_advice"]), 1)
+            self.assertEqual(context_payload["recent_workouts"][0]["workout_activity_type"], "HKWorkoutActivityTypeRunning")
+            self.assertTrue(any(item["record_type"] == "HKQuantityTypeIdentifierStepCount" for item in context_payload["latest_metric_snapshots"]))
+            self.assertTrue(any(item["record_type"] == "HKQuantityTypeIdentifierHeartRate" for item in context_payload["latest_metric_snapshots"]))
+            self.assertEqual(context_payload["sleep_daily"][0]["sleep_hours"], 6.0)
+            self.assertEqual(context_payload["workout_daily"][0]["workout_count"], 1)
+            self.assertEqual(context_payload["workout_daily"][0]["total_distance_km"], 5.0)
+            self.assertEqual(context_payload["workout_daily"][0]["total_active_energy_cal"], 250.0)
 
             self.assertEqual(len(context["active_targets"]), 1)
             self.assertEqual(context["active_targets"][0]["metric"], "HKQuantityTypeIdentifierStepCount")
